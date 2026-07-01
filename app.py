@@ -18,6 +18,13 @@ Configuration (all via environment variables):
                       Default: 300
   TZ_OFFSET_HOURS     Integer hours offset from UTC for date grouping in charts
                       Default: auto-detected from system timezone, fallback -7 (PDT)
+  MODEL_PRICING_FILE  Optional path to a JSON file of per-model pricing
+                      ({"<model>": {"input": <N>, "output": <N>}, ...}) merged
+                      on top of the built-in defaults
+                      Default: unset (built-in defaults only)
+  MODEL_PRICING_JSON  Optional inline JSON with the same shape as
+                      MODEL_PRICING_FILE; applied last (takes precedence)
+                      Default: unset
 """
 
 import json, os, re, sqlite3, threading, time, glob
@@ -48,7 +55,9 @@ app = Flask(__name__)
 ingest_lock = threading.Lock()
 
 # ── Model pricing (per million tokens) ──────────────────────────────
-MODEL_PRICING = {
+# Built-in defaults. Override or extend without editing code via the
+# MODEL_PRICING_FILE / MODEL_PRICING_JSON env vars (see _load_model_pricing).
+_DEFAULT_MODEL_PRICING = {
     # Anthropic
     "claude-sonnet-4-6":  {"input": 5.00,  "output": 25.00},
     "claude-sonnet-4-5":  {"input": 5.00,  "output": 25.00},
@@ -70,6 +79,64 @@ MODEL_PRICING = {
     "qwen3.6-plus":             {"input": 0.50, "output": 3.00},
     "qwen/qwen3.6-plus":        {"input": 0.50, "output": 3.00},
 }
+
+
+def _read_pricing_file(path):
+    """Return the contents of a pricing JSON file, or None if unset/unreadable."""
+    if not path:
+        return None
+    try:
+        with open(os.path.expanduser(path)) as fh:
+            return fh.read()
+    except Exception as e:
+        print(f"[pricing] Could not read MODEL_PRICING_FILE {path!r}: {e}")
+        return None
+
+
+def _load_model_pricing():
+    """Build the model-pricing table: built-in defaults + optional overrides.
+
+    Overrides let prices be tuned/extended without editing code, matching the
+    app's env-var config style:
+
+      MODEL_PRICING_FILE  Path to a JSON file mapping
+                          {"<model>": {"input": <N>, "output": <N>}, ...}
+      MODEL_PRICING_JSON  Inline JSON with the same shape (applied last, so it
+                          takes precedence over MODEL_PRICING_FILE)
+
+    Entries are merged per-model on top of the defaults, so an override may add
+    new models or adjust existing ones while unspecified models keep their
+    default price (and unknown models still fall back in cost_usd). Malformed
+    overrides are ignored with a warning so a bad config never crashes startup.
+    """
+    pricing = {k: dict(v) for k, v in _DEFAULT_MODEL_PRICING.items()}
+    for source in ("MODEL_PRICING_FILE", "MODEL_PRICING_JSON"):
+        if source == "MODEL_PRICING_FILE":
+            raw = _read_pricing_file(os.environ.get("MODEL_PRICING_FILE"))
+        else:
+            raw = os.environ.get("MODEL_PRICING_JSON")
+        if not raw:
+            continue
+        try:
+            overrides = json.loads(raw)
+            if not isinstance(overrides, dict):
+                raise ValueError("pricing override must be a JSON object")
+            for model, price in overrides.items():
+                if (not isinstance(price, dict)
+                        or "input" not in price or "output" not in price):
+                    raise ValueError(f"bad price entry for {model!r}")
+                pricing[model] = {
+                    "input": float(price["input"]),
+                    "output": float(price["output"]),
+                }
+        except Exception as e:
+            print(f"[pricing] Ignoring invalid {source}: {e}")
+    return pricing
+
+
+# Public pricing table (defaults, with any env overrides applied).
+MODEL_PRICING = _load_model_pricing()
+
 
 def cost_usd(model, input_tok, output_tok):
     p = MODEL_PRICING.get(model, {"input": 3.00, "output": 15.00})
