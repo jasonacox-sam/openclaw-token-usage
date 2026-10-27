@@ -3,3 +3,5 @@ __pycache__/
 *.db-journal
 *.pyc
 .env
+*.db.bak*
+__pycache__/
